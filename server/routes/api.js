@@ -22,7 +22,7 @@ try {
 const { getDirectoryContents, searchDirectoryRecursive, resolveSafePath, validateFileName, uniquePath, INTERNAL_DIRS } = require('../utils/fileHandler');
 const { counters, addDownloaded, addUploaded, uptimeSeconds } = require('../utils/counters');
 
-const VERSION = '2.3.2';
+const VERSION = '2.4.0';
 const TRASH_DIR = '.speed-trash';
 const CACHE_DIR = '.speed-cache';
 
@@ -536,6 +536,115 @@ function createApiRouter(getRootDir, opts = {}) {
         } catch (e) {
             if (!res.headersSent) res.status(400).json({ error: e.message || 'Failed to create zip' });
         }
+    });
+
+    // ---- Chunked, resumable uploads (v2.4.0) ----
+    // Big files go up as 8 MB chunks so an upload can be paused, cancelled,
+    // or resumed after the browser is minimised, instead of restarting
+    // from zero. These routes MUST stay above the legacy /^\/upload(.*)$/
+    // route below, whose regex would otherwise swallow them.
+    const chunkUpload = require('../utils/chunkUpload');
+    sweepStaleUploadsOnce();
+
+    const chunkStorage = multer.diskStorage({
+        destination: function (req, file, cb) {
+            // Multer fills req.body as it reads the fields, so the client
+            // must append the fields BEFORE the chunk file in the FormData.
+            try {
+                const dir = chunkUpload.uploadDir(req.body.uploadId);
+                fs.mkdirSync(dir, { recursive: true });
+                cb(null, dir);
+            } catch (e) {
+                cb(e);
+            }
+        },
+        filename: function (req, file, cb) {
+            const idx = Number(req.body.chunkIndex);
+            if (!Number.isInteger(idx) || idx < 0) return cb(new Error('Invalid chunk index'));
+            cb(null, String(idx));
+        }
+    });
+    const chunkReceiver = multer({ storage: chunkStorage, limits: { fileSize: chunkUpload.CHUNK_SIZE + 1024 * 1024 } });
+
+    function sweepStaleUploadsOnce() {
+        try {
+            const removed = chunkUpload.sweepStaleUploads();
+            if (removed > 0) console.log(`[Upload] Removed ${removed} stale chunked upload(s)`);
+        } catch (e) { /* temp dir not ready yet */ }
+    }
+
+    // Which chunks the server already has for this upload (resume probe).
+    router.get(/^\/upload-status\/([A-Za-z0-9_-]+)$/, (req, res) => {
+        const uploadId = req.params[0];
+        if (!chunkUpload.isValidUploadId(uploadId)) return res.status(400).json({ error: 'Invalid upload id' });
+        const meta = chunkUpload.readMeta(uploadId);
+        if (!meta) return res.status(404).json({ error: 'Unknown upload', received: [] });
+        res.json({ uploadId, fileName: meta.fileName, totalChunks: meta.totalChunks, totalSize: meta.totalSize, received: chunkUpload.listReceivedChunks(uploadId) });
+    });
+
+    // One chunk. Fields (in this order): uploadId, chunkIndex, totalChunks,
+    // fileName, totalSize, target — then the 'chunk' file.
+    router.post('/upload-chunk', (req, res) => {
+        chunkReceiver.single('chunk')(req, res, function (err) {
+            if (err) {
+                console.error('Chunk Upload Error:', err);
+                return res.status(400).json({ error: err.message || 'Failed to receive chunk' });
+            }
+            try {
+                const { uploadId, chunkIndex, totalChunks, fileName, totalSize, target } = req.body;
+                const idx = Number(chunkIndex);
+                const total = Number(totalChunks);
+                const size = Number(totalSize);
+                if (!chunkUpload.isValidUploadId(uploadId)) return res.status(400).json({ error: 'Invalid upload id' });
+                if (!Number.isInteger(idx) || idx < 0 || !Number.isInteger(total) || total < 1 || total > 100000 || idx >= total) {
+                    return res.status(400).json({ error: 'Invalid chunk index or total' });
+                }
+                if (!fileName || !validateFileName(fileName)) return res.status(400).json({ error: 'Invalid file name' });
+                if (!Number.isFinite(size) || size < 0) return res.status(400).json({ error: 'Invalid total size' });
+                const targetRel = target || '/';
+                resolveSafePath(getRootDir(), targetRel); // throws on traversal
+                if (!req.file) return res.status(400).json({ error: 'No chunk received' });
+                const meta = chunkUpload.readMeta(uploadId);
+                if (!meta) {
+                    chunkUpload.writeMeta(uploadId, { fileName, totalChunks: total, totalSize: size, targetRel });
+                } else if (meta.fileName !== fileName || meta.totalChunks !== total || meta.totalSize !== size) {
+                    return res.status(400).json({ error: 'Chunk does not match this upload' });
+                }
+                res.json({ success: true, chunkIndex: idx, received: chunkUpload.listReceivedChunks(uploadId) });
+            } catch (e) {
+                console.error('Chunk Processing Error:', e);
+                res.status(400).json({ error: e.message || 'Failed to process chunk' });
+            }
+        });
+    });
+
+    // Join the chunks into the final file (unique name when it exists).
+    router.post('/upload-complete', async (req, res) => {
+        try {
+            const { uploadId, target } = req.body || {};
+            if (!chunkUpload.isValidUploadId(uploadId)) return res.status(400).json({ error: 'Invalid upload id' });
+            const meta = chunkUpload.readMeta(uploadId);
+            if (!meta) return res.status(404).json({ error: 'Unknown upload' });
+            const targetRel = target || meta.targetRel || '/';
+            const targetDir = resolveSafePath(getRootDir(), targetRel);
+            const stats = await fs.promises.stat(targetDir);
+            if (!stats.isDirectory()) return res.status(400).json({ error: 'Upload destination is not a directory' });
+            const dest = uniquePath(path.join(targetDir, meta.fileName));
+            const done = await chunkUpload.assembleChunks(uploadId, dest);
+            addUploaded(done.size);
+            res.json({ success: true, message: 'Upload complete', file: path.basename(dest) });
+        } catch (e) {
+            console.error('Upload Complete Error:', e);
+            res.status(400).json({ error: e.message || 'Failed to complete upload' });
+        }
+    });
+
+    // Drop an unfinished upload and its stored chunks.
+    router.post('/upload-cancel', (req, res) => {
+        const { uploadId } = req.body || {};
+        if (!chunkUpload.isValidUploadId(uploadId)) return res.status(400).json({ error: 'Invalid upload id' });
+        chunkUpload.discardUpload(uploadId);
+        res.json({ success: true });
     });
 
     const storage = multer.diskStorage({

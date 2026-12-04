@@ -1465,6 +1465,10 @@ function setupEventListeners() {
         uploadBtn.onclick = () => uploadInput.click();
         uploadInput.onchange = uploadFiles;
     }
+    const pauseBtn = document.getElementById('upload-pause-btn');
+    if (pauseBtn) pauseBtn.onclick = toggleUploadPause;
+    const cancelBtn = document.getElementById('upload-cancel-btn');
+    if (cancelBtn) cancelBtn.onclick = cancelUpload;
 
     // v2.0 buttons
     const newFolderBtn = document.getElementById('new-folder-btn');
@@ -1587,14 +1591,240 @@ function setupEventListeners() {
 function uploadFiles(event) {
     uploadFilesFromFiles(event.target.files);
 }
-function uploadFilesFromFiles(files) {
+
+// Chunked, resumable uploads (v2.4.0): each file goes up as 8 MB chunks, so
+// Pause, Cancel and resume-after-interruption all work, and an upload cut
+// off while the app is minimised picks up from the last confirmed chunk
+// instead of starting from zero. Must match the server chunk size.
+const CHUNK_SIZE = 8 * 1024 * 1024;
+let uploadJob = null; // { cancelled } for the active batch
+let uploadCtl = null; // { paused, cancelled, xhr, uploadId, fileName } for the active file
+let upLastTime = 0;
+let upLastLoaded = 0;
+
+// Small deterministic hash (cyrb53): the same file in the same folder
+// always gets the same upload id, so re-selecting it resumes the upload.
+function hashUploadId(str) {
+    let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
+    for (let i = 0; i < str.length; i++) {
+        const ch = str.charCodeAt(i);
+        h1 = Math.imul(h1 ^ ch, 2654435761);
+        h2 = Math.imul(h2 ^ ch, 1597334677);
+    }
+    h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+    h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+    return (h2 >>> 0).toString(16).padStart(8, '0') + (h1 >>> 0).toString(16).padStart(8, '0');
+}
+
+function sleep(ms) {
+    return new Promise((r) => setTimeout(r, ms));
+}
+
+function hideUploadCard() {
+    uploadContainer.classList.add('hidden');
+    uploadContainer.classList.remove('flex');
+    const etaEl = document.getElementById('upload-eta');
+    if (etaEl) etaEl.textContent = '';
+}
+
+function setUploadButtons() {
+    const pauseBtn = document.getElementById('upload-pause-btn');
+    if (!pauseBtn || !uploadCtl) return;
+    const label = pauseBtn.querySelector('span');
+    const icon = pauseBtn.querySelector('i');
+    if (uploadCtl.paused) {
+        if (label) label.textContent = 'Resume';
+        if (icon) icon.className = 'ph-bold ph-play';
+    } else {
+        if (label) label.textContent = 'Pause';
+        if (icon) icon.className = 'ph-bold ph-pause';
+    }
+}
+
+function toggleUploadPause() {
+    if (!uploadCtl) return;
+    uploadCtl.paused = !uploadCtl.paused;
+    if (uploadCtl.paused) {
+        if (uploadCtl.xhr) uploadCtl.xhr.abort();
+        releaseWakeLock();
+        uploadStatusText.textContent = 'Paused';
+        showToast('Upload paused — resume whenever you are ready', 'info');
+    } else {
+        requestWakeLock();
+        uploadStatusText.textContent = `Uploading ${uploadCtl.fileName}...`;
+    }
+    setUploadButtons();
+}
+
+async function cancelUpload() {
+    if (!uploadJob && !uploadCtl) return;
+    if (uploadJob) uploadJob.cancelled = true;
+    const id = uploadCtl ? uploadCtl.uploadId : null;
+    if (uploadCtl) {
+        uploadCtl.cancelled = true;
+        if (uploadCtl.xhr) uploadCtl.xhr.abort();
+    }
+    uploadStatusText.textContent = 'Cancelling…';
+    if (id) {
+        try {
+            await fetch('/api/upload-cancel', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ uploadId: id }),
+            });
+        } catch (e) { /* the server sweeps stale uploads itself */ }
+    }
+}
+
+function updateUploadProgress(loaded, total) {
+    const percent = total > 0 ? Math.round((loaded / total) * 100) : 0;
+    uploadProgressBar.style.width = percent + '%';
+    uploadPercentage.textContent = percent + '%';
+
+    const now = Date.now();
+    const timeDiff = (now - upLastTime) / 1000;
+    if (timeDiff > 0.5) {
+        const bytesDiff = loaded - upLastLoaded;
+        const speedBps = bytesDiff / timeDiff;
+        window._upSpeed = speedBps;
+        uploadSpeedText.textContent = `${(speedBps / (1024 * 1024)).toFixed(2)} MB/s`;
+        upLastTime = now;
+        upLastLoaded = loaded;
+    }
+
+    uploadSizeText.textContent = `${(loaded / (1024 * 1024)).toFixed(2)} MB / ${(total / (1024 * 1024)).toFixed(2)} MB`;
+    const etaEl = document.getElementById('upload-eta');
+    if (etaEl) {
+        if (window._upSpeed > 0 && loaded < total) {
+            const remain = Math.ceil((total - loaded) / window._upSpeed);
+            etaEl.textContent = remain > 1 ? `~${formatUptime(remain)} left` : '';
+        } else {
+            etaEl.textContent = '';
+        }
+    }
+}
+
+function chunkByteSize(file, index, totalChunks) {
+    const start = index * CHUNK_SIZE;
+    return Math.min(file.size, start + CHUNK_SIZE) - start;
+}
+
+// One chunk with retries. Resolves true when the server confirms it,
+// 'paused' when the chunk was aborted by Pause, false when cancelled.
+// A failed chunk is retried, then retried slowly forever until the user
+// cancels: that is what lets an upload survive the tab being frozen
+// while the app is minimised and resume when it wakes up.
+function sendChunk(file, uploadId, index, totalChunks, target, job, progress) {
+    return new Promise((resolve) => {
+        let attempt = 0;
+        const tryOnce = () => {
+            if (job.cancelled || (uploadCtl && uploadCtl.cancelled)) return resolve(false);
+            attempt++;
+            const start = index * CHUNK_SIZE;
+            const end = Math.min(file.size, start + CHUNK_SIZE);
+            const form = new FormData();
+            // Fields first: the server reads them before the file arrives.
+            form.append('uploadId', uploadId);
+            form.append('chunkIndex', String(index));
+            form.append('totalChunks', String(totalChunks));
+            form.append('fileName', file.name);
+            form.append('totalSize', String(file.size));
+            form.append('target', target);
+            form.append('chunk', file.slice(start, end));
+            const xhr = new XMLHttpRequest();
+            if (uploadCtl) uploadCtl.xhr = xhr;
+            xhr.open('POST', '/api/upload-chunk', true);
+            xhr.upload.onprogress = (e) => {
+                if (e.lengthComputable) updateUploadProgress(progress.done + e.loaded, progress.total);
+            };
+            xhr.onload = () => {
+                if (xhr.status === 200) return resolve(true);
+                retryOrFail();
+            };
+            xhr.onerror = () => retryOrFail();
+            xhr.onabort = () => {
+                if (job.cancelled || (uploadCtl && uploadCtl.cancelled)) return resolve(false);
+                if (uploadCtl && uploadCtl.paused) return resolve('paused');
+                retryOrFail();
+            };
+            xhr.send(form);
+        };
+        const retryOrFail = () => {
+            if (job.cancelled || (uploadCtl && uploadCtl.cancelled)) return resolve(false);
+            if (attempt < 3) {
+                uploadStatusText.textContent = 'Connection lost — retrying…';
+                setTimeout(tryOnce, 1000 * attempt);
+            } else {
+                uploadStatusText.textContent = 'Waiting for connection…';
+                setTimeout(tryOnce, 5000);
+            }
+        };
+        tryOnce();
+    });
+}
+
+async function uploadOneFile(file, target, job, progress) {
+    const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
+    const uploadId = hashUploadId([file.name, file.size, file.lastModified, target].join('|'));
+    uploadCtl = { paused: false, cancelled: false, xhr: null, uploadId, fileName: file.name };
+    setUploadButtons();
+    uploadStatusText.textContent = `Uploading ${file.name}...`;
+
+    // Resume: ask the server which chunks it already has.
+    let received = new Set();
+    try {
+        const st = await fetch(`/api/upload-status/${uploadId}`);
+        if (st.ok) {
+            const j = await st.json();
+            received = new Set(j.received || []);
+        }
+    } catch (e) { /* fresh upload */ }
+    for (const idx of received) progress.done += chunkByteSize(file, idx, totalChunks);
+    updateUploadProgress(progress.done, progress.total);
+
+    for (let i = 0; i < totalChunks; i++) {
+        if (job.cancelled || uploadCtl.cancelled) return false;
+        while (uploadCtl.paused) {
+            await sleep(300);
+            if (job.cancelled || uploadCtl.cancelled) return false;
+        }
+        if (received.has(i)) continue;
+        const sent = await sendChunk(file, uploadId, i, totalChunks, target, job, progress);
+        if (sent === false) return false;
+        if (sent === 'paused') continue; // retried after resume
+        received.add(i);
+        progress.done += chunkByteSize(file, i, totalChunks);
+        updateUploadProgress(progress.done, progress.total);
+    }
+
+    // Join the chunks on the server.
+    try {
+        const res = await fetch('/api/upload-complete', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ uploadId, target }),
+        });
+        if (!res.ok) return false;
+    } catch (e) {
+        return false;
+    }
+    return true;
+}
+
+async function uploadFilesFromFiles(files) {
     if (!files || files.length === 0) return;
 
     if (activeUploads === 0) {
         requestWakeLock();
     }
-    
     activeUploads++;
+
+    const job = { cancelled: false };
+    uploadJob = job;
+    const progress = { done: 0, total: 0 };
+    for (const f of files) progress.total += f.size;
+    upLastTime = Date.now();
+    upLastLoaded = 0;
 
     // Show Progress UI
     uploadContainer.classList.remove('hidden');
@@ -1603,110 +1833,61 @@ function uploadFilesFromFiles(files) {
     uploadProgressBar.style.width = '0%';
     uploadPercentage.textContent = '0%';
     uploadSpeedText.textContent = '0 MB/s';
-
-    // Calculate total size
-    let totalSize = 0;
-    for (let i = 0; i < files.length; i++) {
-        totalSize += files[i].size;
+    const pauseBtn = document.getElementById('upload-pause-btn');
+    if (pauseBtn) {
+        const label = pauseBtn.querySelector('span');
+        const icon = pauseBtn.querySelector('i');
+        if (label) label.textContent = 'Pause';
+        if (icon) icon.className = 'ph-bold ph-pause';
     }
-    uploadSizeText.textContent = `0 MB / ${(totalSize / (1024 * 1024)).toFixed(2)} MB`;
+    updateUploadProgress(0, progress.total);
 
-    const formData = new FormData();
-    for (let i = 0; i < files.length; i++) {
-        formData.append('files', files[i]);
-    }
-
-    const xhr = new XMLHttpRequest();
-    const uploadPath = currentPath === '' ? '/' : currentPath;
-    xhr.open('POST', `/api/upload${uploadPath}`, true);
-
-    let lastTime = Date.now();
-    let lastLoaded = 0;
-
-    xhr.upload.onprogress = (e) => {
-        if (e.lengthComputable) {
-            const percentComplete = Math.round((e.loaded / e.total) * 100);
-            uploadProgressBar.style.width = percentComplete + '%';
-            uploadPercentage.textContent = percentComplete + '%';
-
-            // Calculate Speed
-            const now = Date.now();
-            const timeDiff = (now - lastTime) / 1000; // in seconds
-            if (timeDiff > 0.5) { // update speed every 500ms
-                const bytesDiff = e.loaded - lastLoaded;
-                const speedBps = bytesDiff / timeDiff;
-                window._upSpeed = speedBps;
-                const speedMbps = (speedBps / (1024 * 1024)).toFixed(2);
-                uploadSpeedText.textContent = `${speedMbps} MB/s`;
-
-                lastTime = now;
-                lastLoaded = e.loaded;
-            }
-
-            // Update loaded size txt + ETA (v2.1)
-            uploadSizeText.textContent = `${(e.loaded / (1024 * 1024)).toFixed(2)} MB / ${(e.total / (1024 * 1024)).toFixed(2)} MB`;
-            const etaEl = document.getElementById('upload-eta');
-            if (etaEl) {
-                if (window._upSpeed > 0 && e.loaded < e.total) {
-                    const remain = Math.ceil((e.total - e.loaded) / window._upSpeed);
-                    etaEl.textContent = remain > 1 ? `~${formatUptime(remain)} left` : '';
-                } else {
-                    etaEl.textContent = '';
-                }
-            }
+    const target = currentPath === '' ? '/' : currentPath;
+    let failed = false;
+    try {
+        for (let i = 0; i < files.length; i++) {
+            if (job.cancelled) break;
+            const ok = await uploadOneFile(files[i], target, job, progress);
+            if (!ok) { failed = true; break; }
         }
-    };
-
-    xhr.onload = () => {
+    } catch (e) {
+        failed = true;
+    } finally {
         activeUploads--;
         if (activeUploads === 0) releaseWakeLock();
-        
-        if (xhr.status === 200) {
-            uploadStatusText.textContent = 'Upload Complete!';
-            uploadProgressBar.classList.replace('from-[#3B82F6]', 'from-emerald-500');
-            uploadProgressBar.classList.replace('to-[#EC4899]', 'to-green-500');
-            showToast('Files uploaded successfully!', 'success');
-
-            // Wait a sec then hide and refresh
-            setTimeout(() => {
-                uploadContainer.classList.add('hidden');
-                uploadContainer.classList.remove('flex');
-                const etaEl = document.getElementById('upload-eta');
-                if (etaEl) etaEl.textContent = '';
-                // reset bar color
-                uploadProgressBar.classList.replace('from-emerald-500', 'from-[#3B82F6]');
-                uploadProgressBar.classList.replace('to-green-500', 'to-[#EC4899]');
-                loadFiles(currentPath);
-            }, 2000);
-        } else {
-            uploadStatusText.textContent = 'Upload Failed';
-            showToast('Failed to upload files', 'error');
-            setTimeout(() => {
-                uploadContainer.classList.add('hidden');
-                uploadContainer.classList.remove('flex');
-                loadFiles(currentPath);
-            }, 2000);
-        }
-
-        // Reset input so same files can be chosen again
+        uploadJob = null;
+        uploadCtl = null;
         uploadInput.value = '';
-    };
+    }
 
-    xhr.onerror = () => {
-        activeUploads--;
-        if (activeUploads === 0) releaseWakeLock();
-        
-        uploadStatusText.textContent = 'Upload Error';
-        showToast('Network error during upload', 'error');
-        setTimeout(() => {
-            uploadContainer.classList.add('hidden');
-            uploadContainer.classList.remove('flex');
-        }, 3000);
-        uploadInput.value = '';
-    };
+    if (job.cancelled) {
+        uploadStatusText.textContent = 'Upload cancelled';
+        showToast('Upload cancelled', 'info');
+        setTimeout(hideUploadCard, 1500);
+        return;
+    }
+    if (failed) {
+        uploadStatusText.textContent = 'Upload Failed';
+        showToast('Failed to upload files', 'error');
+        setTimeout(hideUploadCard, 3000);
+        return;
+    }
+    uploadStatusText.textContent = 'Upload Complete!';
+    uploadProgressBar.classList.replace('from-[#3B82F6]', 'from-emerald-500');
+    uploadProgressBar.classList.replace('to-[#EC4899]', 'to-green-500');
+    showToast('Files uploaded successfully!', 'success');
 
-    xhr.send(formData);
+    // Wait a sec then hide and refresh
+    setTimeout(() => {
+        hideUploadCard();
+        // reset bar color
+        uploadProgressBar.classList.replace('from-emerald-500', 'from-[#3B82F6]');
+        uploadProgressBar.classList.replace('to-green-500', 'to-[#EC4899]');
+        loadFiles(currentPath);
+    }, 2000);
 }
+
 
 // Start
 document.addEventListener('DOMContentLoaded', init);
+

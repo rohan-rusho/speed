@@ -220,7 +220,7 @@
             <!-- Category and View Toolbar -->
             <div class="flex flex-col xl:flex-row xl:items-center justify-between gap-4 mt-3 mb-5">
                 <!-- Categories: segmented pill control -->
-                <div class="flex flex-wrap items-center gap-1 bg-white/60 dark:bg-white/5 backdrop-blur-xl border border-white/70 dark:border-white/10 rounded-full p-1 w-fit max-w-full overflow-x-auto no-scrollbar shadow-sm" id="category-filters" role="tablist" aria-label="Filter by type">
+                <div class="flex flex-nowrap sm:flex-wrap items-center gap-1 bg-white/60 dark:bg-white/5 backdrop-blur-xl border border-white/70 dark:border-white/10 rounded-full p-1 w-fit max-w-full overflow-x-auto sm:overflow-visible no-scrollbar shadow-sm" id="category-filters" role="tablist" aria-label="Filter by type">
                     <button class="filter-chip active" data-filter="all"><i class="ph ph-squares-four mr-1"></i>All</button>
                     <button class="filter-chip" data-filter="folders"><i class="ph ph-folder mr-1"></i>Folders</button>
                     <button class="filter-chip" data-filter="windows"><i class="ph ph-windows-logo mr-1"></i>Windows</button>
@@ -282,7 +282,7 @@
 
     <!-- Floating selection toolbar (v2.1: glass pill, bottom centre) -->
     <div id="selection-toolbar" class="hidden fixed bottom-5 inset-x-0 z-50 px-4">
-        <div class="glass-panel mx-auto w-fit max-w-full bg-white/90 dark:bg-[#1A1E32]/90 backdrop-blur-xl border border-slate-200 dark:border-white/10 rounded-full pl-5 pr-2 py-2 flex flex-wrap items-center justify-center gap-2 text-sm shadow-lift">
+        <div class="glass-panel mx-auto w-fit max-w-full bg-white/90 dark:bg-[#1A1E32]/90 backdrop-blur-xl border border-slate-200 dark:border-white/10 rounded-3xl sm:rounded-full pl-5 pr-2 py-2 flex flex-wrap items-center justify-center gap-2 text-sm shadow-lift">
             <span class="font-bold text-slate-900 dark:text-white whitespace-nowrap"><span id="selection-count">0</span> selected</span>
             <button id="bulk-download-btn" class="bg-gradient-to-r from-cyan-500 to-brand-purple text-white text-xs font-bold rounded-full px-3.5 py-2 min-h-9 flex items-center gap-1.5"><i class="ph-bold ph-download-simple"></i> Bulk Download (Zip)</button>
             <button id="bulk-delete-btn" class="bg-red-500 hover:bg-red-600 text-white text-xs font-bold rounded-full px-3.5 py-2 min-h-9 flex items-center gap-1.5"><i class="ph-bold ph-trash"></i> Delete to Trash</button>
@@ -353,6 +353,15 @@
                 <span id="upload-size-text">0 MB / 0 MB</span>
                 <span id="upload-eta" class="truncate"></span>
                 <span id="upload-speed-text" class="shrink-0">0 MB/s</span>
+            </div>
+            <!-- Pause / Cancel (v2.4.0: chunked uploads can pause and resume) -->
+            <div class="flex gap-2 mt-3">
+                <button id="upload-pause-btn" class="flex-1 bg-slate-100 dark:bg-white/10 hover:bg-slate-200 dark:hover:bg-white/20 text-slate-700 dark:text-slate-200 text-sm font-semibold rounded-full py-2.5 min-h-10 flex items-center justify-center gap-2 transition-all cursor-pointer">
+                    <i class="ph-bold ph-pause"></i><span>Pause</span>
+                </button>
+                <button id="upload-cancel-btn" class="flex-1 bg-red-500/10 hover:bg-red-500/20 text-red-600 dark:text-red-400 text-sm font-semibold rounded-full py-2.5 min-h-10 flex items-center justify-center gap-2 transition-all cursor-pointer border border-red-500/20">
+                    <i class="ph-bold ph-x"></i><span>Cancel</span>
+                </button>
             </div>
         </div>
     </div>

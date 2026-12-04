@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.4.0 — 2026-12-04
+
+### Fixed
+- **Mobile view:** the category filter bar (All / Folders / Windows / Android / Media / Docs / Archives) wrapped into three rows inside a fully rounded pill on phones, ballooning into a tall empty blob. On mobile it is now one swipeable row, and it wraps back into the pill bar on wider screens. The floating selection toolbar had the same problem when its buttons wrapped, so it is a rounded card on mobile and a pill on desktop.
+
+### Added
+- **Pause and Cancel buttons on the upload card.** Uploads are now sent as 8 MB chunks, so Pause stops after the current chunk and Resume picks up where it left off, and Cancel drops the unfinished upload.
+- **Uploads survive the app being minimised.** There is no way for a website to keep uploading in the background exactly like a Chrome download, so Speed does the next best thing that actually works: every confirmed chunk is kept on the server, and if the browser is minimised and the upload is cut off, it resumes automatically from the last confirmed chunk when you come back, or when you re-select the same file. Unfinished uploads older than a day are cleaned up by the server.
+
 ## 2.3.2 — 2026-11-19
 
 ### Fixed
